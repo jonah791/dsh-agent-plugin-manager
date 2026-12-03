@@ -24,6 +24,7 @@ import {
   publicArchive,
   scaffoldSource,
   findPluginsByToolQuery,
+  groupDynamicTools,
   toolFindLines,
   firstSentence,
   preflightCheckLines,
@@ -410,4 +411,40 @@ test('preflight_check 工具接的是同一份纯函数、且 PASS 分支也把 
   assert.match(src, /preflightCheckLines\(pr\.checks\)/, '工具必须用同一份纯函数渲染（判据单一真源）')
   assert.match(src, /v\.note \? '\\n' \+ v\.note : ''/,
     'PASS 分支必须拼上 note——否则改了渲染层，模型还是只看到一行「通过」')
+})
+
+// ── 运行时动态工具分组（2026-12-04：让 tool_find 能查到 MCP 工具）──────────
+// 事故背景：`tool_find("amb")` 查不到 AMB 的 52 个工具（MCP 运行时注册，档案不登记），
+// 于是我对手工 curl 端点的结果才「知道」它们——新会话根本无从得知。
+test('groupDynamicTools: 档案里已有的工具不重复出现', () => {
+  const archived = new Set(['recall', 'remember'])
+  assert.deepEqual(groupDynamicTools(['recall', 'remember'], archived), [])
+})
+
+test('groupDynamicTools: MCP 工具按 server 分组，两个 server 分成两组', () => {
+  const out = groupDynamicTools([
+    'mcp__amb__library_overview',
+    'mcp__amb__search_images',
+    'mcp__aoci__overview',
+    'recall',
+  ], new Set(['recall']))
+  assert.equal(out.length, 2)
+  const amb = out.find((g) => g.name === 'mcp:amb')
+  const aoci = out.find((g) => g.name === 'mcp:aoci')
+  assert.ok(amb && aoci, '两个 MCP server 必须各成一组')
+  assert.deepEqual(amb.tools, ['mcp__amb__library_overview', 'mcp__amb__search_images'])
+  assert.deepEqual(aoci.tools, ['mcp__aoci__overview'])
+  assert.equal(amb.source, 'runtime')
+  assert.match(amb.purpose, /MCP 服务「amb」/)
+})
+
+test('groupDynamicTools: 非 MCP 的动态工具归入「运行时注册」组', () => {
+  const out = groupDynamicTools(['some_dynamic_tool'], new Set())
+  assert.equal(out.length, 1)
+  assert.equal(out[0].name, '(运行时注册)')
+  assert.deepEqual(out[0].tools, ['some_dynamic_tool'])
+})
+
+test('groupDynamicTools: 空运行时面 ⇒ 空数组（不抛）', () => {
+  assert.deepEqual(groupDynamicTools([], new Set(['x'])), [])
 })

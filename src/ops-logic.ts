@@ -775,3 +775,49 @@ export function preflightCheckLines(
     (a[1].ok === b[1].ok ? 0 : a[1].ok ? 1 : -1) || a[0].localeCompare(b[0])
   return entries.sort(order).map(([name, c]) => `  ${c.ok ? '✓' : '✗'} ${name}: ${cut(String(c.detail ?? ''))}`)
 }
+
+/**
+ * 运行时动态工具分组（2026-12-04 新增）。
+ *
+ * 存在理由：`tool_find` 原先只索引**插件档案**里的 `tools` 数组，而 MCP 工具是
+ * MCP 客户端在运行时注册的——档案里从不登记它们。于是「amb 有 52 个工具」这件事
+ * 只有手工打 MCP 端口才知道，`tool_find("amb")` 一个都查不到；换个新会话更不可能知道。
+ * ⇒ 索引改为「档案 ∪ 运行时」的并集：本函数把**不在任何档案里**的工具挑出来，
+ * 按 `mcp__<server>__` 前缀分组（其余归 `(运行时注册)`）。
+ *
+ * 为什么用**差集**而不是硬编码 `mcp__` 前缀：将来任何动态注册的工具（不只是 MCP）
+ * 都自动可见，且新挂一个 MCP 不需要再改代码。
+ * @param liveToolNames - 运行时工具面的工具名（取自 `ctx.tools.definitions()`，只取名字）。
+ * @param archivedNames - 全部插件档案里已登记工具名的并集。
+ * @returns 伪插件条目（与 `ops.list()` 元素同形，可直接并进查询数组）。
+ */
+export function groupDynamicTools(
+  liveToolNames: ReadonlyArray<string>,
+  archivedNames: ReadonlySet<string>,
+): Array<{ name: string; version: string; source: string; purpose: string; tools: string[] }> {
+  const groups = new Map<string, string[]>()
+  for (const tool of liveToolNames) {
+    if (archivedNames.has(tool)) continue
+    // `mcp__<server>__<tool>`：server 名按第一个 `__` 切（MCP server 名不含双下划线）
+    const rest = tool.startsWith('mcp__') ? tool.slice('mcp__'.length) : ''
+    const sep = rest.indexOf('__')
+    const group = sep > 0 ? `mcp:${rest.slice(0, sep)}` : '(运行时注册)'
+    const list = groups.get(group)
+    if (list === undefined) groups.set(group, [tool])
+    else list.push(tool)
+  }
+  const out: Array<{ name: string; version: string; source: string; purpose: string; tools: string[] }> = []
+  for (const [name, tools] of groups) {
+    const isMcp = name.startsWith('mcp:')
+    out.push({
+      name,
+      version: '-',
+      source: 'runtime',
+      purpose: isMcp
+        ? `MCP 服务「${name.slice('mcp:'.length)}」暴露的工具（运行时注册，不在插件档案里；用 tool_call 按名调用）`
+        : '运行时动态注册的工具（不在插件档案里）',
+      tools: tools.sort(),
+    })
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name))
+}

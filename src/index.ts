@@ -49,6 +49,7 @@ import {
   pluginRowId,
   publicArchive,
   purgeReportLines,
+  groupDynamicTools,
   queryTerms,
   registryHasIdFromText,
   SCAFFOLD_PEER_DEPS,
@@ -65,6 +66,12 @@ import { appendLineSafe, formatEventLine } from './event-log.ts'
 // 第三方插件上游更新检查（§5.23 盲区补齐）：判据在纯层，网络/文件在 IO 层
 import { updateLine, type UpdateVerdict } from './update-check.ts'
 import { runUpdateCheck } from './update-io.ts'
+// 自动更新（2026-11-24）：检查 → 计划 → 执行 → 验收 → 失败回滚。判据在纯层，执行在 update-apply
+import { decideAuto, planLine, summarizePlans, type AutoPolicy } from './auto-update.ts'
+import { autoTargets, applyUpdates, plansFromReport, resolveTargets } from './update-orchestrator.ts'
+import {
+  appendHistory, emptyState, isApplying, readState, writeState, type UpdateState,
+} from './update-apply.ts'
 // MCP 服务器专项支持：它们住在 cordis.patch.yml 的 config.args 里（不在 profile 依赖中）
 import { mcpLine } from './mcp-check.ts'
 import { runMcpCheck } from './mcp-io.ts'
@@ -91,6 +98,26 @@ export interface Config {
    * 设 `0` = 关闭该门控（**不建议**：关掉后重启会静默斩断分身，且日志会写明是「按配置关闭」）。
    */
   inflightWindowMs: number
+  /**
+   * 自动更新·定时巡检间隔（分钟，2026-11-24）；`0` = 关闭定时器（工具仍可手动调用）。
+   * 定时巡检本身**只报告**——除非 `updateAutoApply` 显式为 true。
+   */
+  updateIntervalMinutes: number
+  /**
+   * 自动更新·自动执行总开关（**默认 false**）。
+   *
+   * 为什么默认关：升级会改 profile 依赖 + 重装 + 重启 web。这是主人的决策，不该由定时器替他做
+   * （AGENTS.md §1.3「禁止任何自动决策机制」）。开启后仍只升策略放行的档位，且失败自动回滚。
+   */
+  updateAutoApply: boolean
+  /** 允许自动升 minor（默认 false：只自动升 patch）。 */
+  updateAllowMinor: boolean
+  /** 允许自动升 major（默认 false；需与 updateAllowMinor 同时为 true 才生效）。 */
+  updateAllowMajor: boolean
+  /** 自动更新白名单（逗号分隔；空 = 不限）。 */
+  updateAllowlist: string
+  /** 自动更新黑名单（逗号分隔；优先级最高）。 */
+  updateDenylist: string
 }
 export const Config = z.object({
   dshHome: z.string().default(process.env.DSH_HOME || ''),
@@ -102,6 +129,12 @@ export const Config = z.object({
   registryFile: z.string().default(''),
   installTimeoutMs: z.number().default(600000),
   inflightWindowMs: z.number().default(DEFAULT_INFLIGHT_WINDOW_MS),
+  updateIntervalMinutes: z.number().default(360),
+  updateAutoApply: z.boolean().default(false),
+  updateAllowMinor: z.boolean().default(false),
+  updateAllowMajor: z.boolean().default(false),
+  updateAllowlist: z.string().default(''),
+  updateDenylist: z.string().default(''),
 })
 
 export type { PluginArchive } from './registry.ts'
@@ -898,6 +931,215 @@ export function apply(ctx: Context, config: Config): void {
     })
   }
 
+  // ---------- 第三方插件自动更新（2026-11-24） ----------
+  // 为什么集成在插件管理器而不是新插件：升级必须复用本插件的 profile 操作、组合预检与哨兵重启；
+  // 另起一个包要复制 600 行（且两份判据必然漂移，§5.23）。代价可控：三条工具 + 一个定时器。
+
+  const profilesDir = config.profilesDir || join(dshHome, 'profiles')
+  const selfPluginsDir = config.selfPluginsDir || join(dshHome, 'self-plugins')
+  const updateStatePath = join(dshHome || process.cwd(), 'plugin-update-state.json')
+  /** 事件日志一行（与 createOps 内同格式；由此处与 ops 各持一份写入器，格式由 event-log.ts 保证一致）。 */
+  const eventLog = (msg: string): void => {
+    appendLineSafe(join(dshHome || process.cwd(), '.plugin-manager-events.log'), formatEventLine(new Date(), msg))
+  }
+  /**
+   * 写哨兵并绑定触发者会话（与 createOps 的 triggerReload 同协议）。
+   *
+   * 定时巡检没有调用者 ⇒ 回退「活跃主会话」并把来源写进哨兵 note（可诊断）。
+   */
+  const triggerReload = (note: string, caller?: CallerInfo | null): void => {
+    const callerSid = caller?.sessionId ?? null
+    const useCaller = typeof callerSid === 'string' && callerSid.startsWith('session-')
+    let sid: string | undefined
+    let src: string
+    if (useCaller) {
+      sid = callerSid as string
+      src = 'caller'
+    } else {
+      try {
+        sid = resolveActiveSessionId(ctx, config.mainSessionId) ?? undefined
+        src = 'fallback-active(无调用者或非用户会话)'
+      } catch {
+        sid = undefined
+        src = 'unavailable'
+      }
+    }
+    const file = writeSentinel(dshHome, { workspace: config.defaultWorkspace || process.cwd(), sessionId: sid, note: note + ' | trigger=' + src })
+    eventLog('哨兵已写: ' + file + ' | ' + note + ' | trigger=' + src + ' sid=' + String(sid ?? '（无）'))
+  }
+  /** 逗号分隔名单（空串 ⇒ 空数组）。 */
+  const listOf = (s: string): string[] => s.split(',').map((x) => x.trim()).filter((x) => x !== '')
+  /** 当前自动策略（配置 → 策略的唯一映射点）。 */
+  const updatePolicy = (): AutoPolicy => ({
+    enabled: config.updateAutoApply === true,
+    allowMinor: config.updateAllowMinor === true,
+    allowMajor: config.updateAllowMajor === true,
+    allowlist: listOf(config.updateAllowlist),
+    denylist: listOf(config.updateDenylist),
+  })
+  /** 预检用的 dsh bin（与 preflight_check 同一解析路径）。 */
+  const preflightBin = (): string => {
+    if (config.bin) return config.bin
+    try { return require.resolve('@deepseek-ai/dsh/lib/bin.js') } catch { return '' }
+  }
+  /**
+   * 判「有多少升级正在执行」——**在飞分身检测的单一真源**（daemon_restart 与自动更新共用）。
+   *
+   * 两个来源互补：内存会话表（覆盖普通形态）/ 会话目录（真源：子代理会话以裸 uuid 落盘）。
+   * 任一命中即拒绝；两源都读不到时按不命中（不能让一次扫描失败永久卡住重启）。
+   */
+  const detectInflight = (): { hit: boolean; line: string; why: string } => {
+    if (!(config.inflightWindowMs > 0)) {
+      return { hit: false, line: '在飞分身检查：已按配置关闭（inflightWindowMs=0）', why: '' }
+    }
+    const nowMs = Date.now()
+    const notes: string[] = []
+    let inflight: ReturnType<typeof findInFlightSubagents> = []
+    let inflightDirs: ReturnType<typeof findInFlightSessionDirs> = []
+    try {
+      const sessions = (ctx as Context & { sessions?: { list(): SessionListItem[] } }).sessions?.list() ?? []
+      inflight = findInFlightSubagents(sessions, nowMs, config.inflightWindowMs)
+      notes.push('内存会话表 ' + String(sessions.length) + ' 个→命中 ' + String(inflight.length))
+    } catch (e) {
+      notes.push('内存会话表 查询失败→按不命中（' + (e instanceof Error ? e.message : String(e)) + '）')
+    }
+    try {
+      const dirs = listInflightScanDirs(dshHome)
+      inflightDirs = findInFlightSessionDirs(dirs, nowMs, config.inflightWindowMs)
+      notes.push('会话目录 ' + String(dirs.length) + ' 个→命中 ' + String(inflightDirs.length))
+    } catch (e) {
+      notes.push('会话目录 扫描失败→按不命中（' + (e instanceof Error ? e.message : String(e)) + '）')
+    }
+    const hit = inflight.length + inflightDirs.length
+    const why = [describeInFlight(inflight), describeInFlightSessions(inflightDirs)].filter((s) => s !== '').join('；')
+    return {
+      hit: hit > 0,
+      line: '在飞分身检查：' + notes.join(' · ') + (hit > 0 ? ' ⇒ 拒绝' : ' ⇒ 放行'),
+      why,
+    }
+  }
+  /** 跑一次上游检查（工具与定时器共用）。 */
+  const runCheck = async (opts: { only?: string; timeoutMs?: number } = {}) => runUpdateCheck({
+    profilesDir,
+    selfPluginsDir,
+    ...(opts.only === undefined || opts.only === '' ? {} : { only: opts.only }),
+    ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
+  })
+  /** 把一次检查结果写进状态（巡检留痕；写盘失败不阻塞主链路）。 */
+  const persistCheck = (report: Awaited<ReturnType<typeof runUpdateCheck>>): void => {
+    const st = readState(updateStatePath)
+    writeState(updateStatePath, {
+      ...st,
+      lastCheckAt: report.checkedAt,
+      lastCheck: {
+        counts: report.counts as unknown as Record<string, number>,
+        rows: report.rows.map((r) => ({
+          name: r.name, local: r.local, latest: r.latest, verdict: r.verdict, note: r.note, profiles: r.profiles,
+        })),
+        coverage: report.coverage,
+      },
+    })
+  }
+  /** 执行层 IO：装 = 本插件已有的 pnpm install；预检 = 组合变更后的**完整试运行**。 */
+  const updateIO = (profile: string) => {
+    const bin = preflightBin()
+    return {
+      install: (dir: string, timeoutMs: number) => installProfile(dir, timeoutMs),
+      ...(bin === '' ? {} : {
+        preflight: () => preflight({
+          bin,
+          profile,
+          workspace: config.defaultWorkspace || process.cwd(),
+          dshHome,
+          probeExistingFirst: false,
+        }),
+      }),
+      now: () => new Date(),
+    }
+  }
+  /**
+   * 一次「执行」的公共流程：解析目标 → 执行 → 落盘 → 需要时触发重启。
+   *
+   * 失败一律如实返回（不抛）：工具调用者要看到每一条的结果，而不是一句「出错了」。
+   */
+  const executeUpgrade = async (input: {
+    plans: ReturnType<typeof plansFromReport>
+    profile: string
+    restart: boolean
+    caller: CallerInfo | null
+  }): Promise<{ ok: boolean; note: string; apply: Awaited<ReturnType<typeof applyUpdates>> | null }> => {
+    const profileDir = join(profilesDir, input.profile)
+    if (!existsSync(join(profileDir, 'package.json'))) {
+      return { ok: false, note: 'profile 不存在: ' + input.profile, apply: null }
+    }
+    const resolved = resolveTargets({ plans: input.plans, profileDir })
+    if (resolved.targets.length === 0) {
+      return {
+        ok: false,
+        note: '没有可执行项' + (resolved.skipped.length === 0 ? '' : '：' + resolved.skipped.map((s) => s.name + '（' + s.reason + '）').join(' · ')),
+        apply: null,
+      }
+    }
+    const batch = await applyUpdates({
+      profileDir,
+      profile: input.profile,
+      targets: resolved.targets,
+      io: updateIO(input.profile),
+      installTimeoutMs: config.installTimeoutMs,
+    })
+    const st = appendHistory(readState(updateStatePath), batch.records)
+    writeState(updateStatePath, st)
+    eventLog('plugin_update_apply: ' + batch.records.map((r) => r.name + '=' + r.result).join(', '))
+    if (batch.needRestart && input.restart) {
+      triggerReload('plugin_update_apply 升级生效: ' + resolved.targets.map((t) => t.plan.name).join(','), input.caller)
+    }
+    return { ok: batch.failed === 0 && !batch.broken, note: '', apply: batch }
+  }
+  /**
+   * 定时巡检：**只报告**，除非 `updateAutoApply` 显式为 true。
+   *
+   * 定时器不是决策者：它只把「有更新」变成可查的状态；是否升级由策略配置（主人的授权）与工具调用决定。
+   * 有在飞分身 / 已有升级在飞 / 预检不可用 时一律跳过，不冒险。
+   */
+  const scheduledTick = async (): Promise<void> => {
+    try {
+      if (isApplying()) {
+        eventLog('定时巡检跳过：已有升级在执行')
+        return
+      }
+      const inflight = detectInflight()
+      if (inflight.hit) {
+        eventLog('定时巡检跳过：' + inflight.line)
+        return
+      }
+      const report = await runCheck()
+      persistCheck(report)
+      eventLog('定时巡检完成：' + JSON.stringify(report.counts))
+      const policy = updatePolicy()
+      if (!policy.enabled) return
+      const plans = plansFromReport(report)
+      const picked = autoTargets(plans, policy)
+      if (picked.length === 0) return
+      const r = await executeUpgrade({ plans: picked, profile: 'web', restart: true, caller: null })
+      eventLog('定时自动更新：' + (r.note !== '' ? r.note : '执行 ' + String(picked.length) + ' 项'))
+    } catch (e) {
+      // 定时任务不得把异常抛回宿主事件循环：记日志 + 落事件，下次再来
+      const msg = e instanceof Error ? e.message : String(e)
+      logger.warn('定时巡检失败: ' + msg)
+      eventLog('定时巡检失败: ' + msg)
+    }
+  }
+  if (config.updateIntervalMinutes > 0) {
+    const intervalMs = Math.max(30, config.updateIntervalMinutes) * 60_000
+    const timer = setInterval(() => { void scheduledTick() }, intervalMs)
+    timer.unref?.()
+    ctx.effect(() => () => { clearInterval(timer) })
+    logger.info('第三方插件自动更新 · 定时巡检每 ' + String(Math.max(30, config.updateIntervalMinutes)) + ' 分钟'
+      + '（自动执行=' + (config.updateAutoApply ? '开' : '关，只报告') + '）')
+  } else {
+    logger.info('第三方插件自动更新 · 定时巡检已关闭（updateIntervalMinutes=0），工具仍可手动调用')
+  }
+
   ctx.tools.register(defineTool({
     name: 'plugin_list',
     deferLoading: true,
@@ -943,7 +1185,16 @@ export function apply(ctx: Context, config: Config): void {
         name: String(p.name), version: String(p.version), source: String(p.source),
         purpose: String(p.purpose ?? ''), tools: (p.tools ?? []) as string[],
       }))
-      let hits = findPluginsByToolQuery(plugins, query)
+      // 2026-12-04：索引 = 插件档案 ∪ 运行时工具面。
+      // 事故：`tool_find("amb")` 查不到 AMB 的 52 个工具——它们是 MCP 客户端在**运行时**注册的，
+      // 插件档案里从不登记。新会话因此完全不知道这些工具存在（信号不在必经路径上 = 没有）。
+      // 用**差集**而非硬编码 `mcp__` 前缀：将来任何动态注册的工具都自动可见。
+      // 取 `definitions()` 不走 `schemas()`：后者对每个工具深克隆 parameters（toolface 实测 274 个 ≈ 8s），
+      // 而这里只需要工具名。
+      const archivedNames = new Set(plugins.flatMap((p) => p.tools))
+      const dynamic = groupDynamicTools(ctx.tools.definitions().map((d) => String(d.name)), archivedNames)
+      const pool = dynamic.length > 0 ? [...plugins, ...dynamic] : plugins
+      let hits = findPluginsByToolQuery(pool, query)
       let note = ''
       // 多词整串零命中 ⇒ 逐词降级重试，取命中最多的一次。
       // 事故（2026-11-12）：`tool_find("memory merge forget")` 回了「无命中」，我据此对主人断言
@@ -953,7 +1204,7 @@ export function apply(ctx: Context, config: Config): void {
       if (hits.length === 0 && terms.length > 1) {
         let best: { term: string; hits: ReturnType<typeof findPluginsByToolQuery> } | undefined
         for (const term of terms) {
-          const found = findPluginsByToolQuery(plugins, term)
+          const found = findPluginsByToolQuery(pool, term)
           if (found.length > 0 && (best === undefined || found.length > best.hits.length)) {
             best = { term, hits: found }
           }
@@ -1016,6 +1267,259 @@ export function apply(ctx: Context, config: Config): void {
       logger.info(`更新检查：应查 ${report.coverage.expected} 实查 ${report.coverage.queried}` +
         (report.coverage.missing.length > 0 ? ` 漏查 ${report.coverage.missing.join(',')}` : ''))
       return report as any
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'plugin_update_plan',
+    deferLoading: true,
+    description:
+      '第三方插件**升级计划**（只读·只算·不改任何文件）：枚举已装第三方插件 → 查上游最新版 → 逐条判「能不能自动升、升到哪个声明、为什么」。'
+      + '分档互不掩盖：✓可自动（patch 级且声明可安全改写）/ !需确认（minor·major·预发布）/ ✗手工（sha pin·tarball·link·无上游）/ ?不可比 / !查询失败 / =已最新。'
+      + '同时给出「按当前策略哪些会真的被自动执行」。真正动手是 plugin_update_apply。',
+    parameters: {
+      only: { type: 'string', description: '只看某个插件名（可选）' },
+      profile: { type: 'string', description: '目标 profile（缺省 web；只用于判定「能不能在这个 profile 上执行」）' },
+      timeoutMs: { type: 'number', description: '单个上游查询超时（ms，缺省 8000）' },
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          checkedAt: { type: 'string', required: true },
+          counts: { type: 'object', additionalProperties: true, required: true },
+          autoRunnable: { type: 'number', required: true },
+          coverage: { type: 'object', additionalProperties: true, required: true },
+          plans: { type: 'array', required: true, items: { type: 'object', additionalProperties: true } },
+          skipped: { type: 'array', required: true, items: { type: 'object', additionalProperties: true } },
+        },
+      },
+      render: (_a: unknown, v: any) => {
+        const plans = v.plans as Array<Parameters<typeof planLine>[0] & { auto: { run: boolean; reason: string } }>
+        const cov = `覆盖度：应查 ${v.coverage.expected} · 实查 ${v.coverage.queried}` +
+          (v.coverage.missing.length > 0 ? ` · ⚠ 漏查 ${v.coverage.missing.join(', ')}` : '')
+        const cnt = Object.entries(v.counts as Record<string, number>)
+          .filter(([, n]) => n > 0).map(([k, n]) => `${k}=${n}`).join(' · ')
+        const skipped = v.skipped as Array<{ name: string; reason: string }>
+        return [{
+          type: 'text',
+          text: [
+            `第三方插件升级计划 @ ${v.checkedAt}`,
+            cov,
+            `${cnt || '（无条目）'}　按当前策略可自动执行 ${v.autoRunnable} 项`,
+            '',
+            ...(plans.length === 0 ? ['（没有已装第三方插件）'] : plans.map((p) => planLine(p, p.auto))),
+            ...(skipped.length === 0 ? [] : ['', '本 profile 不可执行（跳过原因）：', ...skipped.map((s) => `  - ${s.name}：${s.reason}`)]),
+          ].join('\n'),
+        }]
+      },
+    },
+    async execute(args: { only?: string; profile?: string; timeoutMs?: number }) {
+      const report = await runCheck({
+        ...(args.only === undefined ? {} : { only: args.only }),
+        ...(args.timeoutMs === undefined ? {} : { timeoutMs: args.timeoutMs }),
+      })
+      persistCheck(report)
+      const plans = plansFromReport(report)
+      const policy = updatePolicy()
+      const decisions = plans.map((p) => decideAuto(p, policy))
+      const summary = summarizePlans(plans, policy)
+      const resolved = resolveTargets({ plans, profileDir: join(profilesDir, args.profile || 'web') })
+      logger.info(`升级计划：应查 ${report.coverage.expected} 实查 ${report.coverage.queried} · 可自动 ${summary.autoRunnable}`)
+      return {
+        checkedAt: report.checkedAt,
+        counts: summary.counts,
+        autoRunnable: summary.autoRunnable,
+        coverage: report.coverage,
+        plans: plans.map((p, i) => ({ ...p, auto: decisions[i] ?? { run: false, reason: '未判定' } })),
+        skipped: resolved.skipped,
+      } as any
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'plugin_update_apply',
+    deferLoading: true,
+    description:
+      '**执行第三方插件升级**（一条命令跑完 §5.23 全链路）：改 profile 依赖 → pnpm install → **校验装上的版本** → 组合预检 → 失败自动回滚 → 成功后写哨兵重启。'
+      + '必须显式给 `only`（单个插件，允许 minor/major 档——那是人的决定）或 `all`（按策略执行，默认只升 patch）。'
+      + '硬判据：「install 成功」不是成功——装上的版本不等于目标、或新组合预检 FAIL，都算失败并回滚。'
+      + 'sha pin / tarball / link 形态无法安全改写，一律拒绝（交人工）。有在飞分身时拒绝（重启会斩断它们）。',
+    parameters: {
+      only: { type: 'string', description: '只升这一个插件（与 all 二选一）' },
+      all: { type: 'boolean', description: '按策略执行全部放行项（只升 patch，除非配置放开 minor/major）' },
+      profile: { type: 'string', description: '目标 profile（缺省 web）' },
+      dryRun: { type: 'boolean', description: '只出解析后的计划、不执行（缺省 false）' },
+      restart: { type: 'boolean', description: '成功后写哨兵重启生效（缺省 true）' },
+      timeoutMs: { type: 'number', description: '单个上游查询超时（ms，缺省 8000）' },
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          dryRun: { type: 'boolean', required: true },
+          error: { type: 'string', required: true },
+          note: { type: 'string', required: true },
+          profile: { type: 'string', required: true },
+          targets: { type: 'array', required: true, items: { type: 'object', additionalProperties: true } },
+          skipped: { type: 'array', required: true, items: { type: 'object', additionalProperties: true } },
+          records: { type: 'array', required: true, items: { type: 'object', additionalProperties: true } },
+          okCount: { type: 'number', required: true },
+          failed: { type: 'number', required: true },
+          needRestart: { type: 'boolean', required: true },
+          broken: { type: 'boolean', required: true },
+        },
+      },
+      render: (_a: unknown, v: any) => {
+        if (v.error !== '') return [{ type: 'text', text: '未执行：' + v.error }]
+        const targets = v.targets as Array<{ name: string; from: string; to: string; fromSpec?: string; toSpec?: string }>
+        const records = v.records as Array<{
+          name: string; from: string; to: string; result: string; detail: string; rolledBack: boolean; ms: number
+        }>
+        const head = v.dryRun === true
+          ? `（干跑）将升级 ${targets.length} 项 @ ${v.profile}`
+          : `升级完成 @ ${v.profile}：成功 ${v.okCount} · 失败 ${v.failed}${v.needRestart ? ' · 已写哨兵重启' : ''}`
+        const tLines = targets.map((t) => `  → ${t.name}  ${t.from} ⇒ ${t.to}  ${t.fromSpec ?? ''} ⇒ ${t.toSpec ?? ''}`)
+        const rLines = records.map((r) => {
+          const mark = r.result === 'ok' ? '✓' : (r.rolledBack ? '↩ 已回滚' : '⚠ 回滚未完成')
+          return `${mark}  ${r.name}  ${r.from} ⇒ ${r.to}  [${r.result}] ${String(r.ms)}ms\n      ${r.detail}`
+        })
+        const skipped = v.skipped as Array<{ name: string; reason: string }>
+        return [{
+          type: 'text',
+          text: [
+            head,
+            ...(tLines.length === 0 ? [] : ['目标：', ...tLines]),
+            ...(rLines.length === 0 ? [] : ['', ...rLines]),
+            ...(skipped.length === 0 ? [] : ['', '跳过：', ...skipped.map((s) => `  - ${s.name}：${s.reason}`)]),
+            ...(v.note === '' ? [] : ['', v.note]),
+            ...(v.broken === true ? ['', '⚠ 有升级回滚未完成：磁盘可能半装，按上面的恢复材料人工处理后再重启。'] : []),
+          ].join('\n'),
+        }]
+      },
+    },
+    async execute(args: { only?: string; all?: boolean; profile?: string; dryRun?: boolean; restart?: boolean; timeoutMs?: number }, exec) {
+      // 空结果模板：字段全、值保守（任何早退都返回同一形状，调用方不必猜缺哪个键）
+      const empty: Record<string, any> = { ok: false, dryRun: false, error: '', note: '', profile: args.profile || 'web', targets: [], skipped: [], records: [], okCount: 0, failed: 0, needRestart: false, broken: false }
+      if ((args.only === undefined || args.only === '') && args.all !== true) {
+        return { ...empty, error: '必须指定 only（单个插件）或 all（按策略）——不做无参数全量升级' }
+      }
+      if ((args.only !== undefined && args.only !== '') && args.all === true) {
+        return { ...empty, error: 'only 与 all 二选一' }
+      }
+      if (isApplying()) return { ...empty, error: '已有一次升级在执行（并发会互相踩 profile 组合），等它收尾' }
+      const inflight = detectInflight()
+      if (inflight.hit) {
+        return {
+          ...empty,
+          error: inflight.why + '。它们与 web 同进程，升级后的重启会直接斩断且无法恢复——等它们收工再来。',
+        }
+      }
+      const report = await runCheck({
+        ...(args.only === undefined ? {} : { only: args.only }),
+        ...(args.timeoutMs === undefined ? {} : { timeoutMs: args.timeoutMs }),
+      })
+      persistCheck(report)
+      const plans = plansFromReport(report)
+      const policy = updatePolicy()
+      // 干跑预览时**忽略总开关**（只展示「若开启会挑哪些」），但不放宽 allowMinor/allowMajor——
+      // 那两个才是真正的策略边界；总开关只是「现在要不要动手」。
+      const previewPolicy = args.dryRun === true ? { ...policy, enabled: true } : policy
+      const picked = args.all === true ? autoTargets(plans, previewPolicy) : plans.filter((p) => p.name === args.only)
+      if (picked.length === 0) {
+        const why = args.only === undefined
+          ? '策略未放行任何一项（默认只自动升 patch；查看 plugin_update_plan 的 auto 列）'
+          : `未找到 ${args.only} 的可用升级（可能已是本地最新、无可比上游，或它不在第三方依赖里）`
+        return { ...empty, error: why }
+      }
+      const profile = args.profile || 'web'
+      const profileDir = join(profilesDir, profile)
+      const resolved = resolveTargets({ plans: picked, profileDir })
+      const targetRows = resolved.targets.map((t) => ({
+        name: t.plan.name, from: t.plan.local, to: t.plan.latest ?? '',
+        fromSpec: t.plan.spec, toSpec: t.toSpec,
+      }))
+      if (args.dryRun === true) {
+        return {
+          ...empty, ok: resolved.targets.length > 0, dryRun: true, profile,
+          targets: targetRows, skipped: resolved.skipped,
+          error: resolved.targets.length === 0 ? '没有可执行项（见 skipped）' : '',
+        } as any
+      }
+      const r = await executeUpgrade({ plans: picked, profile, restart: args.restart !== false, caller: extractCaller(exec) })
+      if (r.apply === null) return { ...empty, profile, targets: targetRows, skipped: resolved.skipped, error: r.note }
+      return {
+        ok: r.ok,
+        dryRun: false,
+        error: r.ok ? '' : '有失败项，逐条见 records',
+        note: r.ok ? '' : (r.apply.broken ? '有回滚未完成项，磁盘可能半装' : '失败项已回滚'),
+        profile,
+        targets: targetRows,
+        skipped: resolved.skipped,
+        records: r.apply.records,
+        okCount: r.apply.ok,
+        failed: r.apply.failed,
+        needRestart: r.apply.needRestart,
+        broken: r.apply.broken,
+      } as any
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'plugin_update_status',
+    deferLoading: true,
+    description: '第三方插件自动更新的**历史与策略读数**：上次巡检时间与分档计数、最近升级记录（含回滚结论）、当前策略（只报告/自动执行、清单、间隔）、是否有升级在飞。只读。',
+    parameters: {},
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          lastCheckAt: { type: 'string', required: true },
+          lastCheckCounts: { type: 'object', additionalProperties: true, required: true },
+          lastCheckCoverage: { type: 'object', additionalProperties: true, required: true },
+          policy: { type: 'object', additionalProperties: true, required: true },
+          intervalMinutes: { type: 'number', required: true },
+          applying: { type: 'boolean', required: true },
+          history: { type: 'array', required: true, items: { type: 'object', additionalProperties: true } },
+        },
+      },
+      render: (_a: unknown, v: any) => {
+        const p = v.policy as { enabled: boolean; allowMinor: boolean; allowMajor: boolean; allowlist: string[]; denylist: string[] }
+        const hist = v.history as Array<{ at: string; name: string; from: string; to: string; result: string; rolledBack: boolean; detail: string }>
+        const cnt = Object.entries(v.lastCheckCounts as Record<string, number>)
+          .filter(([, n]) => n > 0).map(([k, n]) => `${k}=${n}`).join(' · ')
+        return [{
+          type: 'text',
+          text: [
+            '第三方插件自动更新 · 状态',
+            `定时巡检：${v.intervalMinutes > 0 ? `每 ${v.intervalMinutes} 分钟` : '已关闭（手动工具仍可用）'}`,
+            `自动执行：${p.enabled ? '开' : '关（只报告——这是默认，升级会重启 web）'}`
+              + `　放行档位：patch${p.allowMinor ? ' + minor' : ''}${p.allowMajor ? ' + major' : ''}`
+              + (p.allowlist.length > 0 ? `　白名单 ${p.allowlist.join(',')}` : '')
+              + (p.denylist.length > 0 ? `　黑名单 ${p.denylist.join(',')}` : ''),
+            `上次巡检：${v.lastCheckAt || '（从未）'}${cnt === '' ? '' : '　' + cnt}`,
+            v.lastCheckCoverage === null ? '' : `覆盖度：应查 ${v.lastCheckCoverage.expected} · 实查 ${v.lastCheckCoverage.queried}`
+              + ((v.lastCheckCoverage.missing ?? []).length > 0 ? ` · ⚠ 漏查 ${(v.lastCheckCoverage.missing as string[]).join(',')}` : ''),
+            v.applying ? '⚠ 当前有升级在执行' : '',
+            '',
+            hist.length === 0 ? '（暂无升级记录）' : '最近升级：',
+            ...hist.slice(-10).reverse().map((h) => `  ${h.at}  ${h.name}  ${h.from} ⇒ ${h.to}  [${h.result}${h.rolledBack ? ' · 已回滚' : ''}]`),
+          ].filter((s) => s !== '').join('\n'),
+        }]
+      },
+    },
+    async execute() {
+      const st = readState(updateStatePath)
+      return {
+        lastCheckAt: st.lastCheckAt,
+        lastCheckCounts: st.lastCheck?.counts ?? {},
+        lastCheckCoverage: st.lastCheck?.coverage ?? { expected: 0, queried: 0, missing: [] },
+        policy: updatePolicy() as unknown as Record<string, unknown>,
+        intervalMinutes: config.updateIntervalMinutes,
+        applying: isApplying(),
+        history: st.history,
+      } as any
     },
   }))
 
@@ -1383,46 +1887,19 @@ export function apply(ctx: Context, config: Config): void {
       // 【在飞分身门控 · 2026-09-22 主人：「重启的时候会打断分身，想办法解决一下」】
       // 子代理与 web **同进程**：kill 即斩断，而它不可寻址（不是 teammate）、不是 job、无 settle 通知
       // ⇒ 重启 = 整轮工作蒸发（当日实测：分身最后产出 14:57:27，我 14:57:32 重启）。
-      // 判据本体 = findInFlightSubagents（纯函数，含对照组测例：超窗/无事件/主会话必须放行）。
-      let inflight: ReturnType<typeof findInFlightSubagents> = []
-      let inflightDirs: ReturnType<typeof findInFlightSessionDirs> = []
-      let inflightLine: string
-      if (config.inflightWindowMs > 0) {
-        const nowMs = Date.now()
-        const notes: string[] = []
-        // 来源①：内存会话表。⚠ **实测不含在飞子代理**（真机日志：候选会话 2 · 命中 0，而分身确在跑），
-        // 保留它成本近零、且能覆盖别的形态，但**不能**作为唯一判据。
-        try {
-          const sessions = (ctx as Context & { sessions?: { list(): SessionListItem[] } }).sessions?.list() ?? []
-          inflight = findInFlightSubagents(sessions, nowMs, config.inflightWindowMs)
-          notes.push('内存会话表 ' + String(sessions.length) + ' 个→命中 ' + String(inflight.length))
-        } catch (e) {
-          notes.push('内存会话表 查询失败→按不命中（' + (e instanceof Error ? e.message : String(e)) + '）')
-        }
-        // 来源②：**会话目录**（真源）——子代理会话以**裸 uuid** 命名落在磁盘上，目录 mtime = 最后写入。
-        try {
-          const dirs = listInflightScanDirs(config.dshHome || process.env.DSH_HOME || '')
-          inflightDirs = findInFlightSessionDirs(dirs, nowMs, config.inflightWindowMs)
-          notes.push('会话目录 ' + String(dirs.length) + ' 个→命中 ' + String(inflightDirs.length))
-        } catch (e) {
-          notes.push('会话目录 扫描失败→按不命中（' + (e instanceof Error ? e.message : String(e)) + '）')
-        }
-        const hit = inflight.length + inflightDirs.length
-        inflightLine = '在飞分身检查：' + notes.join(' · ') + (hit > 0 ? ' ⇒ 拒绝' : ' ⇒ 放行')
-      } else {
-        inflightLine = '在飞分身检查：已按配置关闭（inflightWindowMs=0）——重启将不检查在飞分身'
-      }
+      // 判据本体 = detectInflight（与 plugin_update_apply 共用同一实现，避免两处漂移）。
+      const inflightRes = detectInflight()
+      const inflightLine = inflightRes.line
       logger.info(inflightLine)
       try {
         const fs = await import('node:fs')
         const dir = config.dshHome || process.env.DSH_HOME || ''
         if (dir) fs.appendFileSync(join(dir, '.plugin-manager-events.log'), '[' + new Date().toISOString() + '] ' + inflightLine + '\n')
       } catch { /* 证据行落盘失败不阻断重启判定 */ }
-      if ((inflight.length > 0 || inflightDirs.length > 0) && args.force !== true) {
-        const why = [describeInFlight(inflight), describeInFlightSessions(inflightDirs)].filter((s) => s !== '').join('；')
+      if (inflightRes.hit && args.force !== true) {
         return {
           ok: false,
-          error: '重启被拒绝：' + why + '。它们与 web **同进程**，重启会直接斩断且**无法恢复**（不是 teammate、不是 job、也没有完成通知）。请等它们收工；确要立刻重启请传 force: true（后果：这些分身的工作会丢失）。',
+          error: '重启被拒绝：' + inflightRes.why + '。它们与 web **同进程**，重启会直接斩断且**无法恢复**（不是 teammate、不是 job、也没有完成通知）。请等它们收工；确要立刻重启请传 force: true（后果：这些分身的工作会丢失）。',
         }
       }
       const dshHome = config.dshHome || process.env.DSH_HOME || ''
