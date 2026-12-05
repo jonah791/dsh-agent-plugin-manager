@@ -1,8 +1,8 @@
 <!--
   DSH 插件生态公约声明（plugin-ecosystem-convention · 组合优先/声明清晰/兼容优先）
-  purpose: 插件管理器：插件档案库（来源/版本/用途/工具/挂载状态/配置摘要）+ 生命周期管理（创建/挂载/启停/卸载/改配置）+ 重启闸门（preflight_check / daemon_restart）。
+  purpose: 插件管理器：插件档案库（来源/版本/用途/工具/挂载状态/配置摘要）+ 生命周期管理（创建/挂载/启停/卸载/改配置）+ 第三方插件自动更新（检查/计划/执行/回滚/定时巡检）+ 重启闸门（preflight_check / daemon_restart）。
   inject: 'tools','loader','sessions'（host）；client 侧 inject = 'slots','remote'
-  tools: plugin_list,tool_find,plugin_inspect,plugin_audit,plugin_spec_check,plugin_update_check,plugin_mcp_check,plugin_create,plugin_mount,plugin_unmount,plugin_purge,plugin_configure,preflight_check,daemon_restart（共 14 个）
+  tools: plugin_list,tool_find,plugin_inspect,plugin_audit,plugin_spec_check,plugin_update_check,plugin_update_plan,plugin_update_apply,plugin_update_status,plugin_mcp_check,plugin_create,plugin_mount,plugin_unmount,plugin_purge,plugin_configure,preflight_check,daemon_restart（共 17 个）
   runtime: host + client（GUI 槽位已于 2026-09-13 撤除，界面迁至 dsh-panel 宿主的 plugin-manager 面板；本插件保留 $mount 与 typert remote）
   envDeps: pnpm CLI（挂载/卸载时 spawn install）、@deepseek-ai/dsh/lib/bin.js（试运行入口）、js-yaml、link 依赖 dsh-agent-preflight（预检本体）
   boundary: 能力边界 ≠ 沙箱——有权限的调用方仍能改任意 profile 文件；本插件只保证「改前必备份、失败即回滚、预检不过不重启」；不 kill/spawn web 进程（那属 watch 侧）
@@ -11,7 +11,7 @@
 # dsh-agent-plugin-manager
 
 <p align="center">
-  <a href="https://github.com/jonah791/dsh-agent-plugin-manager"><img src="https://img.shields.io/badge/version-0.3.0-blue" alt="version"></a>
+  <a href="https://github.com/jonah791/dsh-agent-plugin-manager"><img src="https://img.shields.io/badge/version-0.4.0-blue" alt="version"></a>
   <img src="https://img.shields.io/badge/License-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/TypeScript-3178C6" alt="TypeScript">
   <img src="https://img.shields.io/badge/tests-209%20passed-brightgreen" alt="tests">
@@ -23,7 +23,7 @@
 
 ## 能力
 
-**工具面 14 个**（名称逐字来自 `src/index.ts` 的 `ctx.tools.register(defineTool({ name }))`；改工具面时**必须同步改这里与 `package.json` 的 description**——两处都是自述源，2026-10-30 实测它们各自漂移过：description 写着 9、README 写着 11 且其中两个工具根本不存在）：
+**工具面 17 个**（名称逐字来自 `src/index.ts` 的 `ctx.tools.register(defineTool({ name }))`；改工具面时**必须同步改这里与 `package.json` 的 description**——两处都是自述源，2026-10-30 实测它们各自漂移过：description 写着 9、README 写着 11 且其中两个工具根本不存在）：
 
 | 工具 | 用途 |
 |------|------|
@@ -33,6 +33,9 @@
 | `plugin_audit` | **档案漂移审计**（只读）：比对「自述」与「档案事实」——自述工具数 ≠ 清单长度 / 声称有工具但清单为空 / 无用途描述 / 声明挂载但未构建 / 挂载零工具未声称。边界：看不见运行时真实工具面 |
 | `plugin_spec_check` | **规范自检**（只读）：对 `self-plugins` 每个插件跑九项机械判据（ESM / 入口不指源码 / 宿主包不在 dependencies / bundle patch 存在 / 有测试 / README ≥200B / lib 存在 / lib 不旧于 src）。**输出里带未覆盖范围**——`DEFAULT_*` 调参、waterfall 是否调 `next()`、disposer 齐全、branded id、Host-Client 面分离、Model-visible ⟺ logged 六项不在覆盖内，「零命中」不代表合规 |
 | `plugin_update_check` | 第三方插件上游更新检查（只读）：六档互不掩盖——有更新 / 已最新 / 不可比 / 无上游源 / 查询失败 / 已跳过。网络失败绝不读成「没更新」 |
+| `plugin_update_plan` | **升级计划**（只读·只算·不改文件）：检查 + 逐条判「能不能自动升、升到哪个声明、为什么」+ 按当前策略哪些会真的被自动执行。分档：✓可自动（patch 且声明可安全改写）/ !需确认（minor·major·预发布）/ ✗手工（sha pin·tarball·link·无上游）/ ?不可比 / !查询失败 / =已最新 |
+| `plugin_update_apply` | **执行升级**（一条命令跑完 §5.23）：改 profile 依赖 → `pnpm install` → **校验装上的版本** → 组合预检 → 失败自动回滚 → 成功后写哨兵重启。必须显式给 `only`（单个，允许 minor/major——那是人的决定）或 `all`（按策略，默认只升 patch）。**「install 成功」不是成功**：装上的版本 ≠ 目标、或预检 FAIL，都算失败并回滚 |
+| `plugin_update_status` | 自动更新的**历史与策略读数**：上次巡检时间与分档计数、最近升级记录（含回滚结论）、当前策略（只报告/自动执行、白名单黑名单、间隔）、是否有升级在飞 |
 | `plugin_mcp_check` | MCP 服务器专项体检（只读）：四档健康——`active` / `disabled-in-patch` / `denied-runtime`（配置启用但被兼容性预检静默停用）/ `unknown`；并标出浮动版本 |
 | `plugin_create` | 创建新插件脚手架：在 self-plugins 生成 `package.json`/`tsconfig.json`/`src/index.ts`/`README.md`，随后可 `plugin_mount` 挂载 |
 | `plugin_mount` | 挂载到 profile：写 link 依赖 + `pnpm install` + patch insert + 沙盒预检 + 哨兵重启（全自动闭环） |
@@ -72,9 +75,30 @@
 
 （四项路径均可留空回退：`selfPluginsDir`/`profilesDir` 回退到 `${DSH_HOME}/` 下同名目录，`bin` 回退 `require.resolve('@deepseek-ai/dsh/lib/bin.js')`，`defaultWorkspace` 回退 `process.cwd()`。**显式配置更清晰**——回退值依赖进程 cwd，非 web profile 下未必是你想要的。）
 
-**3) 30 秒验证**：调 `plugin_list` → 期望返回三条来源分组（自研/官方/非官方）且 `count` 与列表长度一致；再 `plugin_inspect dsh-agent-plugin-manager` → 期望 `ok: true`、`status` 与运行时 loader 一致、`version` 为 `0.3.0`。
+**3) 30 秒验证**：调 `plugin_list` → 期望返回三条来源分组（自研/官方/非官方）且 `count` 与列表长度一致；再 `plugin_inspect dsh-agent-plugin-manager` → 期望 `ok: true`、`status` 与运行时 loader 一致、`version` 为 `0.4.0`。
 
 > 只读面永不抛：单个坏插件（缺 `package.json`、目录不可读）会被逐目录 `try/catch` 跳过，不影响整体返回。
+
+## 自动更新（2026-11-24）
+
+**默认只报告**：每 `updateIntervalMinutes` 分钟（默认 360）巡检一次第三方插件上游，把分档计数写进 `plugin-update-state.json` 与事件日志——**不动手**。为什么默认关自动执行：升级会改 profile 依赖、重装、重启 web，这是主人的决策，不该由定时器替他做。
+
+三种用法：
+
+1. **看**：`plugin_update_plan`（不动任何文件）→ 逐条给出「✓可自动 / !需确认 / ✗手工」与目标声明。
+2. **升单个**（人的决策已做）：`plugin_update_apply { only: "dsh-ops" }`——允许 minor/major；sha pin / tarball / link 形态仍拒绝（无法安全改写）。
+3. **全自动**：profile patch 里配 `updateAutoApply: true`，**改配置走预检重启生效**（`preflight_check` → `daemon_restart`）。开启后定时巡检自己挑「patch 级且声明可安全改写」的项执行；`updateAllowMinor` / `updateAllowMajor` 才放开更高档位，`updateDenylist` 永远优先。
+
+**一次升级的硬判据**（缺一条就算失败）：
+
+| 判据 | 失败后果 |
+|---|---|
+| `pnpm install` 退出 0 | 回滚 package.json + lockfile 并重装回旧版 |
+| **装上的版本 == 目标版本** | 同上（pnpm 的 `minimumReleaseAge` 会「成功装旧版」——此时 install 成功不等于升到了目标） |
+| 新组合**完整试运行**预检 PASS | 同上（组合变了，现有实例健康 ≠ 新组合可加载） |
+| 回滚本身成功 | 否则报 `rollback-failed` 并给出人工恢复材料路径（**磁盘可能半装，必须人工**） |
+
+有在飞分身时拒绝执行（升级后的重启会斩断它们，且不可恢复）。**来源不可机械改写的形态一律交人工**：`github:o/r#<sha>` / tarball `#<sha>` / `link:` / `file:` / 浮动 `latest`——猜一个 pin 写进去等于静默改变安装来源。
 
 ## 配置
 
@@ -90,6 +114,12 @@
 | `defaultWorkspace` | `''` → `process.cwd()` | 工作区（写入哨兵 + 闸门 workspace 比对） |
 | `registryFile` | `''` | **死配置**：声明与默认值存在，全仓库无读取点（见「未支持项」） |
 | `installTimeoutMs` | `600000` | `pnpm install` 超时（超时 → kill + 标 `[timeout]` + 回滚） |
+| `updateIntervalMinutes` | `360` | 自动更新的定时巡检间隔（分钟）；`0` = 关定时器（工具仍可手动调用）。**定时巡检默认只报告，不动手** |
+| `updateAutoApply` | `false` | 自动执行总开关。**默认关**：升级会改依赖 + 重装 + 重启 web，这是主人的决策，不该由定时器替他做。开启后仍只升策略放行的档位，失败自动回滚 |
+| `updateAllowMinor` | `false` | 允许自动升 minor（默认只自动升 patch） |
+| `updateAllowMajor` | `false` | 允许自动升 major（需与 `updateAllowMinor` 同时为 true） |
+| `updateAllowlist` | `''` | 自动更新白名单（逗号分隔；空 = 不限） |
+| `updateDenylist` | `''` | 自动更新黑名单（逗号分隔；**优先级最高**，名单内永不自动） |
 
 ## 落盘与自证（出问题时先看这里）
 
@@ -101,6 +131,8 @@
 | `.preflight-invoked.json` | 每次 `preflight_check` | `{ at, atMs, workspace, sessionId, pass, mode, caller{ sessionId, isMain, hasAgent, cwd } }`——`caller` 是**真实调用者**（来自 `exec.agent`），`sessionId` 是历史遗留字段（= 活跃会话，**不是**调用者，排查看 `caller`） |
 | `.hot-reload-flag` | 每次操作成功 / `daemon_restart` | 哨兵：JSON `{ workspace, sessionId, note }`——写入即请求 watch 执行「预检 → kill+重启 → 唤醒 → 清哨兵」。**本插件只写哨兵，不自己 kill/拉起进程** |
 | `preflight-fail-report.json` | **仅预检 FAIL 时** | 预检失败明细报告（`src/profile.ts`） |
+| `plugin-update-state.json` | 每次巡检 / 每次升级后 | 自动更新状态：`{ v, lastCheckAt, lastCheck{counts, rows, coverage}, lastAutoAt, lastAutoSummary, history[] }`。**原子写**（temp + rename）；读到坏 JSON / 版本不符一律当空状态（不猜字段） |
+| `<profileDir>/package.json.dsh-update-bak-<ts>`、`pnpm-lock.yaml.dsh-update-bak-<ts>` | 每次升级前 | 升级回滚材料。成功即删；失败保留（`rollback-failed` 时是人工恢复的唯一依据） |
 
 另有两类**回滚副本**（`profile.ts`，每次写前必留）：`<profileDir>/cordis.patch.yml.bak-<ISO 时间戳>`、`<profileDir>/package.json.bak-<ISO 时间戳>`。
 
@@ -136,7 +168,7 @@ stat -c '%y' self-plugins/dsh-agent-plugin-manager/lib/index.js   # ① 本插�
 
 **生效判据**（三选一，按可靠性排序）：
 
-1. **行为级（最直接）**：本会话工具列表里 14 个工具齐（含 `tool_find`/`preflight_check`/`daemon_restart`）；`plugin_inspect dsh-agent-plugin-manager` 返回 `status: mounted`、`version: 0.3.0`。
+1. **行为级（最直接）**：本会话工具列表里 17 个工具齐（含 `tool_find`/`preflight_check`/`daemon_restart`/`plugin_update_apply`）；`plugin_inspect dsh-agent-plugin-manager` 返回 `status: mounted`、`version: 0.4.0`。
 2. **证据级**：调 `preflight_check {mode:'quick'}` 前后各 `cat` 一次 `${DSH_HOME}/.preflight-invoked.json`，`atMs` **前进** ⇒ 当前进程在跑本插件（不是「文件里有过记录」）。
 3. **进程级**：`self-plugins/dsh-agent-plugin-manager/lib/index.js` 的 mtime **≤** web 进程启动时刻，且 `src/` 不新于 `lib/`（源码改了没构建 = 跑的还是旧产物）。
 

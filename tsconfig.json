@@ -20,6 +20,7 @@
     "forceConsistentCasingInFileNames": true,
     "allowImportingTsExtensions": true,
     "rewriteRelativeImportExtensions": true,
+    "noEmitOnError": true,
     "types": [
       "node"
     ]
