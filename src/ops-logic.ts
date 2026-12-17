@@ -787,7 +787,8 @@ export function preflightCheckLines(
  *
  * 为什么用**差集**而不是硬编码 `mcp__` 前缀：将来任何动态注册的工具（不只是 MCP）
  * 都自动可见，且新挂一个 MCP 不需要再改代码。
- * @param liveToolNames - 运行时工具面的工具名（取自 `ctx.tools.definitions()`，只取名字）。
+ * @param liveToolNames - 运行时工具面的工具名（取自 `ctx.tools.definitions()`（≤0.2.3）
+ *   或 `ctx.tools.getAll()`（≥0.3.0），只取名字，不取 schema）。
  * @param archivedNames - 全部插件档案里已登记工具名的并集。
  * @returns 伪插件条目（与 `ops.list()` 元素同形，可直接并进查询数组）。
  */

@@ -201,6 +201,24 @@ interface AgentPresetsLike {
 }
 
 /**
+ * `ctx.tools` 的读口结构视图（同样不 import 宿主包类型）。
+ *
+ * 为什么需要它（2026-12-13 · 适配 DSH 0.3.0）：宿主在 0.2.3→0.3.0 区间把 `ToolsService` 的
+ * `definitions()` / `schemas()` / `executable()` / `resolve()` / `setExecutor()` 全部删除，
+ * `ToolExecutor` 契约换成 `ToolRegistry`。两代 API 同时存在于一份类型里不可能——宿主的 TS 类型
+ * 只有代际其一，直接用任一个 `tsc` 就会在另一代报「属性不存在」。
+ *
+ * 所以这里用结构视图 + 可选链把两代都声明出来，运行期按「先 `definitions()`（0.2.3）
+ * 再 `getAll()`（0.3.0）」取值。这也是本文件一贯做法（见 `AgentPresetsLike`）。
+ */
+interface ToolFaceReadable {
+  /** 0.2.3：全部工具定义（无 scope 概念）。**0.3.0 已删除**。 */
+  definitions?(): readonly { readonly name: string }[]
+  /** 0.3.0：按 scope 取定义，省略 scope 即全局视图。 */
+  getAll?(scope?: unknown): readonly { readonly name: string }[]
+}
+
+/**
  * 读一次预设注册表：`list()` 里每条 `broken` 就是「新建会话会报 agent-preset/invalid」的预设。
  *
  * 两个调用位：
@@ -1189,10 +1207,17 @@ export function apply(ctx: Context, config: Config): void {
       // 事故：`tool_find("amb")` 查不到 AMB 的 52 个工具——它们是 MCP 客户端在**运行时**注册的，
       // 插件档案里从不登记。新会话因此完全不知道这些工具存在（信号不在必经路径上 = 没有）。
       // 用**差集**而非硬编码 `mcp__` 前缀：将来任何动态注册的工具都自动可见。
-      // 取 `definitions()` 不走 `schemas()`：后者对每个工具深克隆 parameters（toolface 实测 274 个 ≈ 8s），
-      // 而这里只需要工具名。
+      // 只取工具名、不取 schema：这里不需要 parameters，拿名字即可（旧 `schemas()` 会深克隆，
+      // toolface 实测 274 个 ≈ 8s，从不适合本处）。
+      //
+      // ⚠ 2026-12-13 适配 0.3.0：宿主删除了 `tools.definitions()`（连同 `schemas`/`executable`/
+      //   `resolve`/`setExecutor`，`ToolExecutor` 契约换 `ToolRegistry`）。官方指南的说法是
+      //   「keep the definitions you registered」⇒ 改用 `getAll(scope)`，省略 scope 即全局视图。
+      //   两代并存用可选链：0.2.3 走 `definitions()`（行为不变），0.3.0 走 `getAll()`。回滚无需再改。
       const archivedNames = new Set(plugins.flatMap((p) => p.tools))
-      const dynamic = groupDynamicTools(ctx.tools.definitions().map((d) => String(d.name)), archivedNames)
+      const face = ctx.tools as unknown as ToolFaceReadable
+      const liveNames = (face.definitions?.() ?? face.getAll?.() ?? []).map((d) => String(d.name))
+      const dynamic = groupDynamicTools(liveNames, archivedNames)
       const pool = dynamic.length > 0 ? [...plugins, ...dynamic] : plugins
       let hits = findPluginsByToolQuery(pool, query)
       let note = ''
