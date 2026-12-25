@@ -808,7 +808,7 @@ export function createOps(ctx: Context, config: Config, loader: { entries(): Ite
           name: nm, version: '0.1.0', description: description || '（待填写用途）', type: 'module',
           main: 'lib/index.js', types: 'lib/types/index.d.ts',
           exports: { '.': { types: './lib/types/index.d.ts', default: './lib/index.js' }, './package.json': './package.json' },
-          files: ['lib', 'README.md'], license: 'MIT',
+          files: ['lib', 'README.md'], license: 'PolyForm-Noncommercial-1.0.0',
           // ⚠ 单一真源常量：范围写成 `^0.x` 会被宿主兼容门**静默** disable（见 SCAFFOLD_PEER_DEPS 的注释）
           peerDependencies: SCAFFOLD_PEER_DEPS,
           devDependencies: { '@types/node': '^22.0.0', typescript: '^5.9.3' },

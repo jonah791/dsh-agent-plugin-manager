@@ -21,7 +21,7 @@
         "README.md",
         "dsh-plugin.json"
     ],
-    "license": "MIT",
+    "license": "PolyForm-Noncommercial-1.0.0",
     "dependencies": {
         "js-yaml": "^4.1.0",
         "dsh-agent-preflight": "link:E:/alice/self-plugins/dsh-agent-preflight"
